@@ -1,0 +1,9 @@
+target/
+/release/*
+!/release/README.md
+/.research/
+/.local/
+*.partial
+*.log
+*.lorea/
+*.lorea-backup

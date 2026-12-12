@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/lorea-core", "crates/lorea-store", "crates/lorea-import", "crates/lorea-app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "Apache-2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# ADR-0002: vendored gpui-base 0.9.1 with precise IME delta and scroll patches.
+# / ADR-0002：内置 gpui-base 0.9.1，含精确 IME 增量与滚动补丁。
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }

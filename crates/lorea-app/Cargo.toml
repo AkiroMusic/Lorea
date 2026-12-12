@@ -1,0 +1,35 @@
+[package]
+name = "lorea-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+fs4 = "=1.1.0"
+gpui-kit = "=0.9.1"
+lorea-core = { path = "../lorea-core" }
+lorea-import = { path = "../lorea-import" }
+lorea-store = { path = "../lorea-store" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+uuid = { version = "=1.29.2", features = ["v4"] }
+zip = { version = "=4.6.1", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+# ADR-0002 verification harness: TestInput / TestWindowExt drive the real
+# InputHandler protocol against a rendered input (see gpui-kit integration
+# tests). "test-support" enables gpui test-support transitively.
+# / ADR-0002 验证挂具：TestInput / TestWindowExt 驱动真实 InputHandler 协议。
+gpui-kit = { version = "=0.9.1", features = ["test-support"] }
+# Test-only: inject corruption below the Store API (dangling chapter rows,
+# empty schema files) to exercise open/export integrity refusals.
+# / 仅测试：在 Store API 之下注入损坏数据，验证打开/导出的完整性拒绝。
+rusqlite = { version = "=0.42.0", features = ["bundled"] }
+
+[[example]]
+name = "official-hello"
+path = "examples/official_hello.rs"
