@@ -1,5 +1,6 @@
 # Lorea
 
+[![Release](https://img.shields.io/github/v/release/AkiroMusic/Lorea)](https://github.com/AkiroMusic/Lorea/releases)
 [![License](https://img.shields.io/github/license/AkiroMusic/Lorea?label=License)](LICENSE)
 
 A fully offline, native Chinese-novel writing studio built with Rust and GPUI. Every project is a local `.lorea` folder backed by SQLite, and nothing leaves the machine — no accounts, no cloud, no telemetry, no AI APIs. Data safety is the first priority: exact-revision atomic saves, autosave that retries instead of giving up, finite history checkpoints and verified project backups.
@@ -15,10 +16,10 @@ A fully offline, native Chinese-novel writing studio built with Rust and GPUI. E
 | Category | Capabilities |
 |----------|-------------|
 | **Writing** | VS Code/Obsidian-style nested manuscript tree with volumes and drag reordering; focus-first editor with soft wrap and no syntax noise; immersive mode; adjustable typography (font size, line height, content width, CJK serif fallback chain); whole-second autosave countdown in the status bar |
-| **Data safety** | Exact-revision atomic saves through a serial save worker; automatic retry after transient failures; rescue export from the live editor buffer; up to 50 history checkpoints per chapter with full restore; verified `.lorea-backup` archives with retention and batch cleanup |
+| **Data safety** | Exact-revision atomic saves through a serial save worker; automatic retry after transient failures; crash-recovery snapshots mirrored to the project every 5 s and surfaced on the next open; rescue export from the live editor buffer; up to 50 history checkpoints per chapter with full restore; verified `.lorea-backup` archives with retention and batch cleanup |
 | **Annotations & links** | Four-color annotations with live highlights, filters and history; rebinding; explicit lore links anchored to quoted prose that turn “needs review” instead of silently drifting |
 | **Lore** | Six entity kinds (person, place, organization, item, event, concept) with aliases, tags, typed fields (text, number, enum, single- and multi-target entity links), introductions, galleries, appearances/backlinks, and mention candidates that require explicit confirmation |
-| **Materials** | Offline import of TXT, DOCX, EPUB, text-layer PDF and static HTML into tagged sources; excerpts with AND tag filtering; insertion into prose as a single undoable edit |
+| **Materials & migration** | Offline import of TXT, DOCX, EPUB, text-layer PDF and static HTML into tagged sources; excerpts with AND tag filtering; insertion into prose as a single undoable edit; **manuscript import** that turns an existing TXT/Markdown/DOCX novel into volumes and chapters after a per-chapter preview (the original file is untouched) |
 | **Search** | Literal search across the current chapter, all prose, lore, materials or everything, with direct navigation to the matched range |
 | **Relations** | Typed relations with forward/inverse labels; symmetric types stored as one canonical row; prose-link evidence; focused deterministic graph (one/two hops, pan, cursor-centered zoom, draggable persistent pins) |
 | **Story time** | Relative story-day or fixed fictional calendars; signed minute ticks; same-tick ordering; hiding without deleting; deterministic consistency report that says “unknown” instead of guessing from prose |
@@ -35,6 +36,12 @@ Requirements: Windows 10/11 x64 with the MSVC toolchain, and Rust 1.96.1 (editio
 cargo build -p lorea-app --release --locked
 target\release\lorea-app.exe
 ```
+
+## Download / 下载
+
+Grab the latest portable build from the [Releases](https://github.com/AkiroMusic/Lorea/releases) page: `Lorea-v1.0.0-windows-x64.zip` with `SHA256SUMS.txt` and `THIRD_PARTY_NOTICES.txt`. Unzip anywhere and run `lorea-app.exe` — no installer, no admin rights.
+
+从 [Releases](https://github.com/AkiroMusic/Lorea/releases) 页获取最新便携版：`Lorea-v1.0.0-windows-x64.zip` 附 `SHA256SUMS.txt` 与 `THIRD_PARTY_NOTICES.txt`。解压到任意目录运行 `lorea-app.exe`——无需安装器与管理员权限。
 
 The executable is not committed. A fresh clone contains only `release/README.md`; rebuild locally with the command above. Each delivery round refreshes [release/](release/README.md) with the packaged executable, its SHA-256 and verification notes.
 
@@ -68,6 +75,7 @@ cargo build -p lorea-app --release --locked
 - [Editor adapter contract](docs/EDITOR-ADAPTER.md) — the binding between editor events, core transactions and persistence.
 - [Dependencies and licenses](docs/DEPENDENCIES.md) — pinned versions, source review and the offline lockfile note.
 - [ADRs](docs/adr/) — phase-zero boundaries and the gpui-base patch decision.
+- [Performance baseline](docs/PERFORMANCE.md) — measured open/search/save/edit numbers with the reproducible harness.
 - [Runtime evidence](docs/SPIKE-RESULTS.md) — commands and observations from verification runs.
 - [Development plan](Lorea_Development_Plan.md) — the complete product specification and task list.
 
@@ -94,10 +102,10 @@ Lorea 是面向长篇中文小说的单用户桌面应用，使用 Rust 与 GPUI
 | 类别 | 能力 |
 |------|------|
 | **写作** | VS Code/Obsidian 式嵌套正文树（卷分组、拖拽排序）；专注优先编辑器（软换行、无语法噪声）；沉浸模式；可调排版（字号、行距、版心宽度、中文衬线回退链）；状态栏整秒自动保存倒计时 |
-| **数据安全** | 经串行保存 worker 的精确版本原子保存；瞬时失败自动重试；从实时编辑器缓冲导出救援副本；每章最多 50 个历史检查点可完整恢复；可校验的 `.lorea-backup` 备份含保留轮转与批量清理 |
+| **数据安全** | 经串行保存 worker 的精确版本原子保存；瞬时失败自动重试；崩溃恢复快照每 5 秒镜像到项目内并在下次打开时提示；从实时编辑器缓冲导出救援副本；每章最多 50 个历史检查点可完整恢复；可校验的 `.lorea-backup` 备份含保留轮转与批量清理 |
 | **批注与链接** | 四色批注与实时高亮、筛选、历史与重绑；锚定正文引文的显式设定链接，文字被改写时转“待复核”而非悄悄漂移 |
 | **设定** | 六类词条（人物、地点、组织、物品、事件、概念）带别名、标签、类型字段（文本、数字、枚举、单/多目标词条链接）、介绍、图集、出场回查，以及需显式确认的候选提及 |
-| **素材** | 离线导入 TXT、DOCX、EPUB、文本层 PDF 与静态 HTML 为带标签来源；摘录支持 AND 标签筛选；插入正文为一次可撤销编辑 |
+| **素材与迁移** | 离线导入 TXT、DOCX、EPUB、文本层 PDF 与静态 HTML 为带标签来源；摘录支持 AND 标签筛选；插入正文为一次可撤销编辑；**旧稿导入**把已有 TXT/Markdown/DOCX 小说经逐章预览转为卷与章节（原文件不动） |
 | **搜索** | 字面搜索覆盖当前章、全部正文、设定、素材或全部，并直接跳转命中范围 |
 | **关系** | 类型化关系带正/反称谓；对称类型只存一条规范行；正文链接证据；聚焦确定性关系图（一/两跳、平移、光标中心缩放、可拖动持久图钉） |
 | **故事时间** | 相对故事日或均质固定架空历法；有符号分钟 tick；同刻排序；隐藏而不删除；确定性一致性报告，对自由文本明确报“未知”而不猜测 |

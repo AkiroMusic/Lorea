@@ -540,13 +540,43 @@ pub fn load_config() -> AppConfig {
 /// Persists the user config; failures are reported but never fatal.
 /// 持久化用户配置；失败仅上报，不致命。
 pub fn save_config(config: &AppConfig) -> Result<(), ProjectError> {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_string_pretty(config)
         .map_err(|error| ProjectError::Config(error.to_string()))?;
-    fs::write(&path, json).map_err(|error| ProjectError::Config(error.to_string()))
+    atomic_write(&config_path(), json.as_bytes())
+}
+
+/// Writes `contents` to `path` so a crash mid-write can never corrupt the
+/// destination: a sibling `.<filename>.tmp` file is written and flushed in the
+/// same directory first, then renamed over `path`. On Windows `fs::rename`
+/// replaces an existing destination (MoveFileEx with
+/// MOVEFILE_REPLACE_EXISTING), so the rename is the atomic commit; a failed
+/// rename removes the leftover temporary file best-effort.
+/// / 原子写入 `path`：先在同目录写好并 flush 兄弟临时文件 `.<filename>.tmp`，
+/// 再 rename 覆盖目标，写一半崩溃不会损坏原文件。Windows 的 `fs::rename` 会
+/// 替换已存在的目标（MoveFileEx + MOVEFILE_REPLACE_EXISTING），rename 即原子
+/// 提交；rename 失败时尽力删除残留临时文件。
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), ProjectError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| ProjectError::Config(error.to_string()))?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| ProjectError::Config(format!("invalid config path: {}", path.display())))?;
+    let temporary = path.with_file_name(format!(".{name}.tmp"));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    written.map_err(|error| {
+        // Best-effort cleanup; the destination is untouched either way.
+        // / 尽力清理；无论成败目标文件都未被破坏。
+        let _ = fs::remove_file(&temporary);
+        ProjectError::Config(error.to_string())
+    })
 }
 
 /// Moves `path` to the front of the recents list, deduplicating and capping.

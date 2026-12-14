@@ -72,7 +72,7 @@ pub use lore::{
 };
 pub use materials::{AssetRow, ExcerptInsertionRow, ExcerptRow, SourceChunkRow, SourceRow};
 pub use relations::{GraphPinRow, RelationRow, RelationTypeRow};
-pub use search::{SearchFilter, SearchHit, SearchScope};
+pub use search::{SearchFilter, SearchHit, SearchOutcome, SearchScope, SearchTotals};
 pub use story_time::{CalendarParts, CalendarRow, EventTimeRow};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

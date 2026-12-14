@@ -104,6 +104,38 @@ pub struct SearchHit {
     pub range_utf8: Option<Range<usize>>,
 }
 
+/// Per-chapter cap on prose hits: bounded so one noisy chapter cannot crowd
+/// out other kinds. / 每章正文命中上限：避免单一高密度章节挤占其他类型。
+const PROSE_HITS_PER_CHAPTER: usize = 20;
+
+/// Per-kind total-match counting stops here to bound scan cost. A capped
+/// total is a lower bound ("at least 10,000"); counts under the cap are
+/// exact. / 每类总数统计到该上限为止以约束扫描成本；达到上限的总数是下界
+/// （“至少 10,000”），上限内的计数为精确值。
+const TOTAL_MATCH_CAP: u64 = 10_000;
+
+/// Per-kind match totals for one literal search, so the UI can show
+/// "共 N 处 · 显示前 M". Counting continues past the hit limit and is capped
+/// per kind at [`TOTAL_MATCH_CAP`]. / 一次字面搜索的每类匹配总数，供 UI 显示
+/// “共 N 处 · 显示前 M”。计数在命中上限之后继续，每类以 [`TOTAL_MATCH_CAP`]
+/// 为上限。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchTotals {
+    pub prose: u64,
+    pub annotations: u64,
+    pub lore: u64,
+    pub materials: u64,
+}
+
+/// Hits plus per-kind totals from one literal search. Hits stay grouped by
+/// kind in the order prose, annotations, lore, materials.
+/// / 一次字面搜索的命中与每类总数。命中按类型分组排列：正文、批注、设定、素材。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub totals: SearchTotals,
+}
+
 impl Store {
     /// Literal search. `current_document` is required for
     /// [`SearchScope::CurrentChapter`]. Results are capped at `limit`.
@@ -128,36 +160,86 @@ impl Store {
         current_document: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        if query.is_empty() || limit == 0 || !filter.any_content() {
-            return Ok(Vec::new());
-        }
         let mut hits = Vec::new();
+        self.run_literal_search(query, filter, current_document, limit, false, &mut hits)?;
+        Ok(hits)
+    }
+
+    /// Literal search returning hits grouped by kind plus per-kind totals;
+    /// the totals keep counting past `limit` (see [`SearchTotals`]), and a
+    /// total that reaches [`TOTAL_MATCH_CAP`] is reported at the cap as a
+    /// lower bound. Filtering semantics match
+    /// [`Self::search_literal_filtered`]. / 字面搜索，命中按类型分组并附带每类
+    /// 总数；总数在 limit 之后继续统计（见 [`SearchTotals`]），达到
+    /// [`TOTAL_MATCH_CAP`] 的总数按下界报告。筛选语义与
+    /// [`Self::search_literal_filtered`] 相同。
+    pub fn search_literal_outcome(
+        &mut self,
+        query: &str,
+        filter: SearchFilter,
+        current_document: Option<&str>,
+        limit: usize,
+    ) -> Result<SearchOutcome> {
+        let mut hits = Vec::new();
+        let totals =
+            self.run_literal_search(query, filter, current_document, limit, true, &mut hits)?;
+        Ok(SearchOutcome { hits, totals })
+    }
+
+    /// One ordered pass over the enabled kinds, shared by the hits-only and
+    /// outcome searches: hits are appended up to `limit`; with `counting`,
+    /// per-kind totals keep counting past the limit up to
+    /// [`TOTAL_MATCH_CAP`]. / 仅命中搜索与 outcome 搜索共用的单次有序扫描：
+    /// 命中至多追加 limit 条；counting 时每类总数在 limit 之后继续统计，
+    /// 至多到 [`TOTAL_MATCH_CAP`]。
+    fn run_literal_search(
+        &mut self,
+        query: &str,
+        filter: SearchFilter,
+        current_document: Option<&str>,
+        limit: usize,
+        counting: bool,
+        hits: &mut Vec<SearchHit>,
+    ) -> Result<SearchTotals> {
+        let mut totals = SearchTotals::default();
+        if query.is_empty() || limit == 0 || !filter.any_content() {
+            return Ok(totals);
+        }
         if filter.prose {
-            self.search_prose(
+            totals.prose = self.search_prose(
                 query,
                 filter.current_chapter_only,
                 current_document,
                 limit,
-                &mut hits,
+                hits,
+                counting,
             )?;
         }
         if filter.annotations {
-            self.search_annotations(
+            totals.annotations = self.search_annotations(
                 query,
                 filter.current_chapter_only,
                 current_document,
                 limit,
-                &mut hits,
+                hits,
+                counting,
             )?;
         }
         if filter.lore {
-            self.search_lore(query, limit, &mut hits)?;
+            totals.lore = self.search_lore(query, limit, hits, counting)?;
         }
         if filter.materials {
-            self.search_materials(query, limit, &mut hits)?;
+            totals.materials = self.search_materials(query, limit, hits, counting)?;
         }
         hits.truncate(limit);
-        Ok(hits)
+        Ok(totals)
+    }
+
+    /// Whether one kind's scan keeps looking: hits still have room, or
+    /// counting continues under [`TOTAL_MATCH_CAP`]. / 单一类型扫描是否继续：
+    /// 命中仍有余量，或计数在 [`TOTAL_MATCH_CAP`] 内继续。
+    fn scan_continues(hits_len: usize, limit: usize, counted: u64, counting: bool) -> bool {
+        hits_len < limit || (counting && counted < TOTAL_MATCH_CAP)
     }
 
     fn search_prose(
@@ -167,9 +249,11 @@ impl Store {
         current_document: Option<&str>,
         limit: usize,
         hits: &mut Vec<SearchHit>,
-    ) -> Result<()> {
+        counting: bool,
+    ) -> Result<u64> {
+        let mut counted: u64 = 0;
         for chapter in self.chapters()? {
-            if hits.len() >= limit {
+            if !Self::scan_continues(hits.len(), limit, counted, counting) {
                 break;
             }
             if chapter.deleted_at.is_some() {
@@ -181,24 +265,33 @@ impl Store {
             let Some(document) = self.load(&chapter.document_id)? else {
                 continue;
             };
-            for range in find_all(&document.text, query, 5) {
-                hits.push(SearchHit {
-                    kind: "Prose".to_owned(),
-                    title: chapter.title.clone(),
-                    subtitle: snippet(&document.text, &range),
-                    document_id: Some(chapter.document_id.clone()),
-                    chapter_id: Some(chapter.id.clone()),
-                    entity_id: None,
-                    excerpt_id: None,
-                    source_id: None,
-                    range_utf8: Some(range),
-                });
-                if hits.len() >= limit {
-                    break;
+            // Per-chapter cap: one noisy chapter cannot crowd out other kinds;
+            // totals below keep counting its full occurrences.
+            // / 每章上限：避免高密度章节挤占其他类型；下方总数继续统计该章的
+            // 全部出现。
+            if hits.len() < limit {
+                for range in find_all(&document.text, query, PROSE_HITS_PER_CHAPTER) {
+                    hits.push(SearchHit {
+                        kind: "Prose".to_owned(),
+                        title: chapter.title.clone(),
+                        subtitle: snippet(&document.text, &range),
+                        document_id: Some(chapter.document_id.clone()),
+                        chapter_id: Some(chapter.id.clone()),
+                        entity_id: None,
+                        excerpt_id: None,
+                        source_id: None,
+                        range_utf8: Some(range),
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
                 }
             }
+            if counting && counted < TOTAL_MATCH_CAP {
+                counted += count_all(&document.text, query, TOTAL_MATCH_CAP - counted);
+            }
         }
-        Ok(())
+        Ok(counted)
     }
 
     fn search_annotations(
@@ -208,7 +301,8 @@ impl Store {
         current_document: Option<&str>,
         limit: usize,
         hits: &mut Vec<SearchHit>,
-    ) -> Result<()> {
+        counting: bool,
+    ) -> Result<u64> {
         let mut statement = self.connection.prepare(
             "SELECT a.id, a.document_id, COALESCE(c.id, ''), COALESCE(c.title, ''),
                     a.body, COALESCE(an.quote, ''), COALESCE(an.start_byte, 0),
@@ -233,8 +327,9 @@ impl Store {
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut counted: u64 = 0;
         for (_, document_id, chapter_id, chapter_title, body, quote, start, end) in rows {
-            if hits.len() >= limit {
+            if !Self::scan_continues(hits.len(), limit, counted, counting) {
                 break;
             }
             if current_chapter_only && current_document != Some(document_id.as_str()) {
@@ -247,32 +342,42 @@ impl Store {
             } else {
                 continue;
             };
-            hits.push(SearchHit {
-                kind: "Annotation".to_owned(),
-                title: if chapter_title.is_empty() {
-                    "批注".to_owned()
-                } else {
-                    chapter_title
-                },
-                subtitle: snippet(source, &range),
-                document_id: Some(document_id.clone()),
-                chapter_id: if chapter_id.is_empty() {
-                    None
-                } else {
-                    Some(chapter_id)
-                },
-                entity_id: None,
-                excerpt_id: None,
-                source_id: None,
-                range_utf8: Some(start..end.max(start)),
-            });
+            if hits.len() < limit {
+                hits.push(SearchHit {
+                    kind: "Annotation".to_owned(),
+                    title: if chapter_title.is_empty() {
+                        "批注".to_owned()
+                    } else {
+                        chapter_title
+                    },
+                    subtitle: snippet(source, &range),
+                    document_id: Some(document_id.clone()),
+                    chapter_id: if chapter_id.is_empty() {
+                        None
+                    } else {
+                        Some(chapter_id)
+                    },
+                    entity_id: None,
+                    excerpt_id: None,
+                    source_id: None,
+                    range_utf8: Some(start..end.max(start)),
+                });
+            }
+            counted += 1;
         }
-        Ok(())
+        Ok(counted)
     }
 
-    fn search_lore(&mut self, query: &str, limit: usize, hits: &mut Vec<SearchHit>) -> Result<()> {
+    fn search_lore(
+        &mut self,
+        query: &str,
+        limit: usize,
+        hits: &mut Vec<SearchHit>,
+        counting: bool,
+    ) -> Result<u64> {
+        let mut counted: u64 = 0;
         for entity in self.entities(None)? {
-            if hits.len() >= limit {
+            if !Self::scan_continues(hits.len(), limit, counted, counting) {
                 break;
             }
             let mut subtitle: Option<String> = None;
@@ -297,22 +402,25 @@ impl Store {
                 matched_range = Some(range);
             }
             if let Some(subtitle) = subtitle {
-                hits.push(SearchHit {
-                    kind: "Lore".to_owned(),
-                    title: entity.name.clone(),
-                    subtitle,
-                    document_id: matched_range
-                        .as_ref()
-                        .map(|_| entity.intro_document_id.clone()),
-                    chapter_id: None,
-                    entity_id: Some(entity.id.clone()),
-                    excerpt_id: None,
-                    source_id: None,
-                    range_utf8: matched_range,
-                });
+                if hits.len() < limit {
+                    hits.push(SearchHit {
+                        kind: "Lore".to_owned(),
+                        title: entity.name.clone(),
+                        subtitle,
+                        document_id: matched_range
+                            .as_ref()
+                            .map(|_| entity.intro_document_id.clone()),
+                        chapter_id: None,
+                        entity_id: Some(entity.id.clone()),
+                        excerpt_id: None,
+                        source_id: None,
+                        range_utf8: matched_range,
+                    });
+                }
+                counted += 1;
             }
         }
-        Ok(())
+        Ok(counted)
     }
 
     fn search_materials(
@@ -320,23 +428,28 @@ impl Store {
         query: &str,
         limit: usize,
         hits: &mut Vec<SearchHit>,
-    ) -> Result<()> {
+        counting: bool,
+    ) -> Result<u64> {
+        let mut counted: u64 = 0;
         for source in self.sources()? {
-            if hits.len() >= limit {
+            if !Self::scan_continues(hits.len(), limit, counted, counting) {
                 break;
             }
             if let Some(range) = find_first(&source.title, query) {
-                hits.push(SearchHit {
-                    kind: "Source".to_owned(),
-                    title: source.title.clone(),
-                    subtitle: format!("来源：{}", snippet(&source.title, &range)),
-                    document_id: None,
-                    chapter_id: None,
-                    entity_id: None,
-                    excerpt_id: None,
-                    source_id: Some(source.id.clone()),
-                    range_utf8: None,
-                });
+                if hits.len() < limit {
+                    hits.push(SearchHit {
+                        kind: "Source".to_owned(),
+                        title: source.title.clone(),
+                        subtitle: format!("来源：{}", snippet(&source.title, &range)),
+                        document_id: None,
+                        chapter_id: None,
+                        entity_id: None,
+                        excerpt_id: None,
+                        source_id: Some(source.id.clone()),
+                        range_utf8: None,
+                    });
+                }
+                counted += 1;
                 continue;
             }
             if let Some(chunk) = self
@@ -345,21 +458,24 @@ impl Store {
                 .find(|chunk| chunk.text.contains(query))
             {
                 let range = find_first(&chunk.text, query).unwrap_or(0..0);
-                hits.push(SearchHit {
-                    kind: "Source".to_owned(),
-                    title: source.title.clone(),
-                    subtitle: format!("来源块：{}", snippet(&chunk.text, &range)),
-                    document_id: None,
-                    chapter_id: None,
-                    entity_id: None,
-                    excerpt_id: None,
-                    source_id: Some(source.id.clone()),
-                    range_utf8: None,
-                });
+                if hits.len() < limit {
+                    hits.push(SearchHit {
+                        kind: "Source".to_owned(),
+                        title: source.title.clone(),
+                        subtitle: format!("来源块：{}", snippet(&chunk.text, &range)),
+                        document_id: None,
+                        chapter_id: None,
+                        entity_id: None,
+                        excerpt_id: None,
+                        source_id: Some(source.id.clone()),
+                        range_utf8: None,
+                    });
+                }
+                counted += 1;
             }
         }
         for excerpt in self.excerpts()? {
-            if hits.len() >= limit {
+            if !Self::scan_continues(hits.len(), limit, counted, counting) {
                 break;
             }
             let source = if let Some(range) = find_first(&excerpt.text, query) {
@@ -372,24 +488,27 @@ impl Store {
                 None
             };
             if let Some(subtitle) = source {
-                hits.push(SearchHit {
-                    kind: "Excerpt".to_owned(),
-                    title: if excerpt.title.is_empty() {
-                        "摘录".to_owned()
-                    } else {
-                        excerpt.title.clone()
-                    },
-                    subtitle,
-                    document_id: None,
-                    chapter_id: None,
-                    entity_id: None,
-                    excerpt_id: Some(excerpt.id.clone()),
-                    source_id: excerpt.source_id.clone(),
-                    range_utf8: None,
-                });
+                if hits.len() < limit {
+                    hits.push(SearchHit {
+                        kind: "Excerpt".to_owned(),
+                        title: if excerpt.title.is_empty() {
+                            "摘录".to_owned()
+                        } else {
+                            excerpt.title.clone()
+                        },
+                        subtitle,
+                        document_id: None,
+                        chapter_id: None,
+                        entity_id: None,
+                        excerpt_id: Some(excerpt.id.clone()),
+                        source_id: excerpt.source_id.clone(),
+                        range_utf8: None,
+                    });
+                }
+                counted += 1;
             }
         }
-        Ok(())
+        Ok(counted)
     }
 }
 
@@ -410,6 +529,24 @@ fn find_all(text: &str, query: &str, max: usize) -> Vec<Range<usize>> {
         offset = start + query.len();
     }
     ranges
+}
+
+/// Count of non-overlapping literal occurrences, up to `max`. / 互不重叠的
+/// 字面出现次数，至多统计 `max` 处。
+fn count_all(text: &str, query: &str, max: u64) -> u64 {
+    if query.is_empty() || max == 0 {
+        return 0;
+    }
+    let mut count: u64 = 0;
+    let mut offset = 0;
+    while count < max {
+        let Some(found) = text[offset..].find(query) else {
+            break;
+        };
+        count += 1;
+        offset += found + query.len();
+    }
+    count
 }
 
 fn find_first(text: &str, query: &str) -> Option<Range<usize>> {

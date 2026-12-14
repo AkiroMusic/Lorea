@@ -925,20 +925,44 @@ impl Workbench {
         let _ = window;
     }
 
-    /// Creates at most one backup per UTC day, checked at most hourly; a
-    /// failed backup is surfaced, never silent. The archive is written on the
-    /// background executor with a second store connection, so the main thread
-    /// only receives the outcome.
-    /// / 每个 UTC 日至多一份备份，每小时最多检查一次，失败明确提示。归档在
-    /// 后台执行器上用第二连接写出，主线程只接收结果。
-    pub fn maybe_daily_backup(&mut self, cx: &mut Context<Self>) {
-        if self.last_backup_check.elapsed() < std::time::Duration::from_secs(3600) {
+    /// Creates at most one backup per UTC day. The hourly cadence stays as
+    /// the fallback check, and the day's backup fires ~2 minutes after the
+    /// session's first text modification so short sessions still get one; the
+    /// one-shot modification trigger is consumed as soon as a check runs, so
+    /// the autosave tick never rescans the folder at 10 Hz. A failed backup
+    /// is surfaced, never silent. The archive is written on the background
+    /// executor with a second store connection, so the main thread only
+    /// receives the outcome.
+    /// / 每个 UTC 日至多一份备份。每小时一次的旧节拍保留为兜底检查，且当日备份
+    /// 在会话首次正文修改约 2 分钟后触发，短会话也有备份；修改触发为一次性，
+    /// 检查执行后立即消费，自动保存节拍不会以 10Hz 反复扫描目录。失败明确
+    /// 提示。归档在后台执行器上用第二连接写出，主线程只接收结果。
+    pub fn maybe_daily_backup(
+        &mut self,
+        cx: &mut Context<Self>,
+        first_modification: Option<std::time::Instant>,
+    ) {
+        let hourly_due = self.last_backup_check.elapsed() >= std::time::Duration::from_secs(3600);
+        // The day's backup fires ~2 minutes after the first modification so
+        // short sessions still get one; / 当日备份在首次修改约 2 分钟后触发，
+        // 短会话也有备份；
+        let modification_due = first_modification
+            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(120));
+        if !hourly_due && !modification_due {
             return;
         }
         self.last_backup_check = std::time::Instant::now();
         if self.has_unsaved_changes() {
+            // Keep the trigger armed so the next tick retries once autosave
+            // has caught up. / 保留触发状态，等自动保存跟上后下一拍重试。
             return;
         }
+        // Consume the one-shot trigger before scanning: whatever this check
+        // finds (day already backed up, or the archive gets scheduled now),
+        // the modification path has nothing left to repeat next tick.
+        // / 扫描前消费一次性触发：无论本次检查结果如何（当日已有备份，或归档
+        // 即将写入），修改路径下一拍都无需再触发。
+        self.session_first_modification = None;
         let backups = self.project.paths.root.join("backups");
         let today = Utc::now().format("%Y%m%d").to_string();
         let has_today = fs::read_dir(&backups)

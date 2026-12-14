@@ -5,7 +5,7 @@
 //! / 计划 §3.1 的写作工作台：顶部项目标题栏、三栏布局（可收起章节栏、弹性正文、
 //! 底部状态栏）、自动保存与章节生命周期动作。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
@@ -288,6 +288,17 @@ pub struct Workbench {
     pub(crate) last_history_checkpoint: Instant,
     /// Last time the daily-backup check ran. / 上次每日备份检查时间。
     pub(crate) last_backup_check: Instant,
+    /// `Instant` of this session's first text modification, arming the daily
+    /// backup ~2 minutes later (see backup.rs). / 本次会话首次正文修改的时间，
+    /// 约 2 分钟后触发每日备份（见 backup.rs）。
+    pub(crate) session_first_modification: Option<Instant>,
+    /// Recovery-snapshot cadence per document; keys exist only while a dirty
+    /// document has been mirrored. / 每文档恢复快照节拍记录；仅已镜像的脏文档
+    /// 持有键。
+    recovery_last_write: BTreeMap<String, Instant>,
+    /// Set once the session's stale-snapshot check has been scheduled.
+    /// / 会话的陈旧快照检查已排程一次。
+    recovery_checked: bool,
     /// Lore workspace: active kind filter and search input.
     /// / 设定工作区：当前类型筛选与搜索框。
     pub lore_kind: EntityKind,
@@ -496,6 +507,9 @@ impl Workbench {
                 history: Vec::new(),
                 last_history_checkpoint: Instant::now(),
                 last_backup_check: Instant::now(),
+                session_first_modification: None,
+                recovery_last_write: BTreeMap::new(),
+                recovery_checked: false,
                 last_countdown_seconds: None,
                 lore_kind: EntityKind::Person,
                 lore_search,
@@ -865,6 +879,12 @@ impl Workbench {
         }
         if !event.edits().is_empty() {
             self.autosave.record_edit(Instant::now());
+            // First text modification of the session arms the daily-backup
+            // policy; later edits keep the original instant.
+            // / 会话首次正文修改武装每日备份策略；后续编辑保留最初时刻。
+            if self.session_first_modification.is_none() {
+                self.session_first_modification = Some(Instant::now());
+            }
         }
     }
 
@@ -1168,6 +1188,52 @@ impl Workbench {
         for adapter in self.adapters.values_mut() {
             changed |= adapter.poll_save();
         }
+        // Mirror dirty buffers into recovery/ at most every RECOVERY_INTERVAL,
+        // so an abnormal exit loses at most one interval instead of the session
+        // since the last commit. Mirroring is best effort and never blocks
+        // saving. The adapters map is keyed by chapter id, so the dirty scan
+        // iterates values directly instead of looking up by document id.
+        // / 至多每 RECOVERY_INTERVAL 把脏缓冲镜像进 recovery/，异常退出最多损失
+        // 一个提交间隔而非上次提交后的全部会话。镜像尽力而为，绝不阻塞保存。
+        // 适配器映射以章节 id 为键，因此脏扫描直接迭代值，而不是按文档 id 查找。
+        for adapter in self.adapters.values() {
+            if !adapter.is_dirty() {
+                continue;
+            }
+            let mirrored_at = self.recovery_last_write.get(&adapter.document_id).copied();
+            if mirrored_at
+                .is_some_and(|at| now.duration_since(at) < crate::recovery::RECOVERY_INTERVAL)
+            {
+                continue;
+            }
+            let text = adapter.editor_text(cx);
+            let revision = adapter.persisted_revision();
+            let document_id = adapter.document_id.clone();
+            let _ = crate::recovery::write_snapshot(
+                &self.project.paths.root,
+                &document_id,
+                revision,
+                &text,
+            );
+            self.recovery_last_write.insert(document_id, now);
+            changed = true;
+        }
+        // Once a save lands, the mirrored file would no longer be stale; drop
+        // it together with its tracker entry. / 保存落库后镜像文件不再 stale；
+        // 连同记录一并清除。
+        let tracked = self.recovery_last_write.keys().cloned().collect::<Vec<_>>();
+        for document_id in tracked {
+            let settled = self
+                .adapters
+                .values()
+                .find(|adapter| adapter.document_id == document_id)
+                .is_none_or(|adapter| !adapter.is_dirty() && !adapter.has_in_flight_save());
+            if settled {
+                self.recovery_last_write.remove(&document_id);
+                crate::recovery::clear_snapshot(&self.project.paths.root, &document_id);
+                changed = true;
+            }
+        }
         // A failed worker save leaves a retryable failure with unacknowledged
         // edits: re-arm the policy once so the next due tick retries it
         // instead of waiting for new input.
@@ -1235,7 +1301,7 @@ impl Workbench {
             cx.notify();
         }
         self.maybe_checkpoint_history(cx);
-        self.maybe_daily_backup(cx);
+        self.maybe_daily_backup(cx, self.session_first_modification);
     }
 
     /// Flushes the active chapter's pending edits to the store immediately
@@ -1635,6 +1701,16 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Once per session: surface crash-recovery snapshots newer than the
+        // stored text, deferred so the dialog opens after this render.
+        // / 每会话一次：呈现比已存正文更新的崩溃恢复快照；延迟到本次渲染之后
+        // 再开对话框。
+        if !self.recovery_checked {
+            self.recovery_checked = true;
+            cx.defer_in(window, |this, window, cx| {
+                this.check_recovery_snapshots(window, cx)
+            });
+        }
         // First, the one `&mut self` render step: later renders borrow `self`
         // immutably, and edition-2024 `impl Trait` captures keep those borrows
         // alive in the element variables.

@@ -4209,7 +4209,7 @@ dependencies = [
 
 [[package]]
 name = "lorea-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "fs4",
@@ -4227,11 +4227,11 @@ dependencies = [
 
 [[package]]
 name = "lorea-core"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "lorea-import"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "encoding_rs",
  "html5ever",
@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "lorea-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rusqlite",
  "serde_json",

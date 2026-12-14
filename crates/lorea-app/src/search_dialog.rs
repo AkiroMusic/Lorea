@@ -12,14 +12,14 @@ use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
 };
-use lorea_store::{SearchFilter, SearchHit, SearchScope};
+use lorea_store::{SearchFilter, SearchHit, SearchOutcome, SearchScope};
 
 use crate::workspace::Workbench;
 
 struct SearchDialogState {
     filter: SearchFilter,
     query: Entity<InputState>,
-    results: Vec<SearchHit>,
+    outcome: SearchOutcome,
     searched: bool,
     workbench: WeakEntity<Workbench>,
 }
@@ -42,7 +42,7 @@ pub fn open_search_dialog(
     let state = cx.new(|_| SearchDialogState {
         filter: SearchFilter::all(),
         query,
-        results: Vec::new(),
+        outcome: SearchOutcome::default(),
         searched: false,
         workbench: workbench.clone(),
     });
@@ -57,7 +57,7 @@ pub fn open_search_dialog(
                 let options = state.read(cx);
                 let filter = options.filter;
                 let query_input = options.query.clone();
-                let results = options.results.clone();
+                let outcome = options.outcome.clone();
                 let searched = options.searched;
                 // Scope is two independent choices: where (active chapter vs
                 // whole project) and what (prose / notes / lore / materials).
@@ -154,7 +154,7 @@ pub fn open_search_dialog(
                     .max_h(px(380.))
                     .overflow_y_scroll()
                     .gap_1();
-                if results.is_empty() {
+                if outcome.hits.is_empty() {
                     list = list.child(
                         div()
                             .py_3()
@@ -167,28 +167,89 @@ pub fn open_search_dialog(
                             }),
                     );
                 }
-                for (index, hit) in results.iter().enumerate() {
-                    let hit = hit.clone();
-                    let workbench = workbench.clone();
-                    let kind = match hit.kind.as_str() {
-                        "Prose" => "正文",
-                        "Annotation" => "批注",
-                        "Lore" => "设定",
-                        "Source" => "来源",
-                        "Excerpt" => "摘录",
-                        other => other,
-                    };
+                // The store returns hits grouped by kind in the section order
+                // below; only nonempty sections render, each with a "total vs
+                // shown" note when truncated. / 存储层按下列分节顺序按类型分组
+                // 返回命中；仅渲染非空节，被截断的节附“共/显示前”提示。
+                let totals = outcome.totals;
+                let totals_sum = totals.prose + totals.annotations + totals.lore + totals.materials;
+                let mut rendered = 0;
+                for (label, kinds, total) in [
+                    ("正文 / Prose", &["Prose"] as &[&str], totals.prose),
+                    (
+                        "批注 / Annotations",
+                        &["Annotation"] as &[&str],
+                        totals.annotations,
+                    ),
+                    ("设定 / Lore", &["Lore"] as &[&str], totals.lore),
+                    (
+                        "素材 / Materials",
+                        &["Source", "Excerpt"] as &[&str],
+                        totals.materials,
+                    ),
+                ] {
+                    let shown: Vec<SearchHit> = outcome
+                        .hits
+                        .iter()
+                        .filter(|hit| kinds.contains(&hit.kind.as_str()))
+                        .cloned()
+                        .collect();
+                    let shown_count = shown.len();
+                    if shown_count == 0 {
+                        continue;
+                    }
                     list = list.child(
-                        Button::new(format!("search-hit-{index}"))
-                            .ghost()
-                            .small()
-                            .label(format!("{kind} · {} — {}", hit.title, hit.subtitle))
-                            .on_click(move |_, window, cx| {
-                                let hit = hit.clone();
-                                let _ = workbench
-                                    .update(cx, |this, cx| this.open_search_hit(&hit, window, cx));
-                                window.close_dialog(cx);
-                            }),
+                        div()
+                            .pt_1()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label.to_owned()),
+                    );
+                    for hit in &shown {
+                        let hit = hit.clone();
+                        let kind = match hit.kind.as_str() {
+                            "Prose" => "正文",
+                            "Annotation" => "批注",
+                            "Lore" => "设定",
+                            "Source" => "来源",
+                            "Excerpt" => "摘录",
+                            other => other,
+                        };
+                        let index = rendered;
+                        rendered += 1;
+                        let workbench = workbench.clone();
+                        list = list.child(
+                            Button::new(format!("search-hit-{index}"))
+                                .ghost()
+                                .small()
+                                .label(format!("{kind} · {} — {}", hit.title, hit.subtitle))
+                                .on_click(move |_, window, cx| {
+                                    let _ = workbench.update(cx, |this, cx| {
+                                        this.open_search_hit(&hit, window, cx)
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        );
+                    }
+                    if total > shown_count as u64 {
+                        list = list.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "共 {total} 处 · 显示前 {shown_count} 处 / \
+                                     {total} total · showing first {shown_count}"
+                                )),
+                        );
+                    }
+                }
+                if totals_sum > outcome.hits.len() as u64 {
+                    list = list.child(
+                        div()
+                            .pt_1()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child("结果已截断，可缩小范围 / Results truncated; narrow the query"),
                     );
                 }
                 let state_search = state.clone();
@@ -215,7 +276,7 @@ pub fn open_search_dialog(
                                         let options = state_search.read(cx);
                                         let filter = options.filter;
                                         let workbench = options.workbench.clone();
-                                        let results = workbench
+                                        let outcome = workbench
                                             .upgrade()
                                             .map(|workbench| {
                                                 workbench.update(cx, |this, _| {
@@ -224,7 +285,7 @@ pub fn open_search_dialog(
                                             })
                                             .unwrap_or_default();
                                         state_search.update(cx, |options, cx| {
-                                            options.results = results;
+                                            options.outcome = outcome;
                                             options.searched = true;
                                             cx.notify();
                                         });
@@ -247,14 +308,15 @@ impl Workbench {
     /// Runs the store's literal search for the active project.
     /// / 在当前项目执行存储层字面搜索。
     pub fn search_project(&mut self, query: &str, scope: SearchScope) -> Vec<SearchHit> {
-        self.search_project_filtered(query, scope.to_filter())
+        self.search_project_filtered(query, scope.to_filter()).hits
     }
 
-    /// Literal search with the panel's custom content/place filter.
-    /// / 按面板的自定义内容/位置筛选执行字面搜索。
-    pub fn search_project_filtered(&mut self, query: &str, filter: SearchFilter) -> Vec<SearchHit> {
+    /// Literal search with the panel's custom content/place filter, returning
+    /// hits plus per-kind totals. / 按面板的自定义内容/位置筛选执行字面搜索，
+    /// 返回命中与每类总数。
+    pub fn search_project_filtered(&mut self, query: &str, filter: SearchFilter) -> SearchOutcome {
         if query.is_empty() {
-            return Vec::new();
+            return SearchOutcome::default();
         }
         let current = self
             .active_adapter()
@@ -262,12 +324,12 @@ impl Workbench {
         match self
             .project
             .store
-            .search_literal_filtered(query, filter, current.as_deref(), 100)
+            .search_literal_outcome(query, filter, current.as_deref(), 100)
         {
-            Ok(hits) => hits,
+            Ok(outcome) => outcome,
             Err(error) => {
                 self.status_message = format!("搜索失败 / Search failed: {error}");
-                Vec::new()
+                SearchOutcome::default()
             }
         }
     }

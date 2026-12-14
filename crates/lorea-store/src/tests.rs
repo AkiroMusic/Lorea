@@ -1917,3 +1917,147 @@ fn migrates_version11_and_version12_fixtures_with_linked_data() {
         let _ = connection;
     }
 }
+
+#[test]
+fn noisy_chapter_prose_hits_are_capped_and_totals_count_everything() {
+    let directory = TestDirectory::new();
+    let mut store = Store::open(directory.database()).unwrap();
+    store.create_project("p1", "Search").unwrap();
+    store.create_chapter("c1", "第一章", "d1").unwrap();
+    // One chapter with 26 occurrences of the query: 20 become hits, all 26
+    // are counted. Lore and materials match too.
+    // / 单章 26 处查询命中：20 条成为命中，总数统计全部 26 处；设定与素材
+    // 同样命中。
+    let text = "林舟继续赶路。".repeat(26);
+    store
+        .save(
+            &PersistedDocument {
+                id: "d1".into(),
+                revision: 1,
+                text,
+                anchors: vec![],
+            },
+            ExpectedRevision::Exact(0),
+        )
+        .unwrap();
+    store
+        .create_entity("e1", EntityKind::Person, "林舟", "intro-1", 1)
+        .unwrap();
+    store
+        .upsert_asset(&AssetRow {
+            id: "asset-1".into(),
+            sha256: "a".repeat(64),
+            relative_path: "assets/aa/source.txt".into(),
+            mime: "text/plain".into(),
+            bytes: 10,
+            width: None,
+            height: None,
+            created_at: 1,
+        })
+        .unwrap();
+    store
+        .create_source(
+            &SourceRow {
+                id: "source-1".into(),
+                asset_id: "asset-1".into(),
+                title: "林舟笔记".into(),
+                author: String::new(),
+                source_url: String::new(),
+                original_filename: "source.txt".into(),
+                sha256: "a".repeat(64),
+                parser_version: "lorea-import/1".into(),
+                extraction_status: "committed".into(),
+                active_extraction_id: Some("ex-1".into()),
+                imported_at: 2,
+                chunk_count: 1,
+            },
+            "ex-1",
+            "[]",
+            &[("char:0".into(), "正文之外提到林舟。".into())],
+        )
+        .unwrap();
+    store
+        .insert_excerpt(&ExcerptRow {
+            id: "excerpt-1".into(),
+            source_id: Some("source-1".into()),
+            source_chunk_id: Some("source-1:chunk:0".into()),
+            title: String::new(),
+            text: "摘录里也有林舟。".into(),
+            note: String::new(),
+            created_at: 3,
+            updated_at: 3,
+        })
+        .unwrap();
+
+    let outcome = store
+        .search_literal_outcome("林舟", SearchScope::All.to_filter(), Some("d1"), 100)
+        .unwrap();
+    let prose = outcome
+        .hits
+        .iter()
+        .filter(|hit| hit.kind == "Prose")
+        .count();
+    assert_eq!(prose, 20, "per-chapter prose hits are capped");
+    // Kinds stay grouped: after the capped prose section only lore and
+    // materials remain. / 类型保持分组：正文节之后只剩设定与素材。
+    let rest = &outcome.hits[prose..];
+    assert!(
+        rest.iter().all(|hit| hit.kind != "Prose"),
+        "kinds stay grouped: {:?}",
+        outcome
+            .hits
+            .iter()
+            .map(|hit| hit.kind.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        rest.iter()
+            .any(|hit| hit.kind == "Lore" && hit.entity_id.as_deref() == Some("e1")),
+        "lore hit survives a noisy chapter: {rest:?}"
+    );
+    assert!(
+        rest.iter().any(|hit| hit.kind == "Source"),
+        "source hit survives: {rest:?}"
+    );
+    assert!(
+        rest.iter().any(|hit| hit.kind == "Excerpt"),
+        "excerpt hit survives: {rest:?}"
+    );
+    assert_eq!(outcome.totals.prose, 26, "totals count past the hit cap");
+    assert_eq!(outcome.totals.lore, 1);
+    assert_eq!(outcome.totals.materials, 2);
+    // The hits-only path shares the same scan. / 仅命中路径与 outcome 共用扫描。
+    let hits_only = store
+        .search_literal_filtered("林舟", SearchScope::All.to_filter(), Some("d1"), 100)
+        .unwrap();
+    assert_eq!(hits_only, outcome.hits);
+}
+
+#[test]
+fn prose_totals_stop_at_the_per_kind_cap() {
+    let directory = TestDirectory::new();
+    let mut store = Store::open(directory.database()).unwrap();
+    store.create_project("p1", "Search").unwrap();
+    store.create_chapter("c1", "第一章", "d1").unwrap();
+    let text = "林舟".repeat(10_001);
+    store
+        .save(
+            &PersistedDocument {
+                id: "d1".into(),
+                revision: 1,
+                text,
+                anchors: vec![],
+            },
+            ExpectedRevision::Exact(0),
+        )
+        .unwrap();
+    let outcome = store
+        .search_literal_outcome("林舟", SearchScope::All.to_filter(), Some("d1"), 100)
+        .unwrap();
+    // At the cap the total is a documented lower bound.
+    // / 达到上限时总数是文档说明的下界。
+    assert_eq!(outcome.totals.prose, 10_000);
+    assert_eq!(outcome.totals.annotations, 0);
+    assert_eq!(outcome.totals.lore, 0);
+    assert_eq!(outcome.totals.materials, 0);
+}

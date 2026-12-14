@@ -16,6 +16,21 @@ fn temp_parent(tag: &str) -> PathBuf {
     dir
 }
 
+/// Serializes tests that flip the process-global `LOREA_CONFIG_PATH`: parallel
+/// tests would otherwise race each other's config path.
+/// / 串行化改写进程全局 `LOREA_CONFIG_PATH` 的测试：否则并行测试会互相抢夺
+/// 配置路径。
+static CONFIG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Holds the config-env lock for one test; tolerates a poisoned mutex left by
+/// a panicked sibling.
+/// / 为单个测试持有配置环境锁；容忍兄弟测试 panic 留下的毒锁。
+fn config_env_guard() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Project bootstrap: creates the directory layout, manifest, database and a
 /// project row whose title matches the directory name.
 /// / 引导：目录结构、manifest、数据库与项目行齐备。
@@ -331,6 +346,7 @@ fn recents_dedupe_is_case_and_prefix_insensitive() {
 /// / 创建与随后打开同一项目写入完全相同的最近项目拼写，启动器不会重复展示。
 #[test]
 fn create_and_open_agree_on_recents_spelling() {
+    let _config_env = config_env_guard();
     let scratch = temp_parent("recents-config");
     unsafe {
         std::env::set_var("LOREA_CONFIG_PATH", scratch.join("config.json"));
@@ -360,4 +376,49 @@ fn create_and_open_agree_on_recents_spelling() {
     }
     let _ = fs::remove_dir_all(&parent);
     let _ = fs::remove_dir_all(scratch);
+}
+
+/// Config persistence is atomic: a second save replaces the first payload,
+/// overwriting an existing file works, and no `.<name>.tmp` residue is left
+/// in the config directory. / 配置持久化为原子操作：第二次保存覆盖第一次内容，
+/// 覆盖已存在文件亦可用，配置目录不残留 `.<name>.tmp` 临时文件。
+#[test]
+fn save_config_writes_atomically_without_temp_residue() {
+    let _config_env = config_env_guard();
+    let scratch = temp_parent("atomic-config");
+    unsafe {
+        std::env::set_var("LOREA_CONFIG_PATH", scratch.join("config.json"));
+    }
+    let first = AppConfig {
+        recent_projects: vec!["C:/proj/one.lorea".into()],
+        ..AppConfig::default()
+    };
+    project::save_config(&first).expect("first save");
+    assert!(scratch.join("config.json").is_file(), "config written");
+
+    let second = AppConfig {
+        recent_projects: vec!["C:/proj/two.lorea".into(), "C:/proj/three.lorea".into()],
+        ..AppConfig::default()
+    };
+    project::save_config(&second).expect("second save overwrites the existing file");
+    let loaded = project::load_config();
+    assert_eq!(
+        loaded.recent_projects, second.recent_projects,
+        "the second payload is the persisted one"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&scratch)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        leftovers,
+        vec!["config.json".to_owned()],
+        "no .config.json.tmp residue: {leftovers:?}"
+    );
+
+    unsafe {
+        std::env::remove_var("LOREA_CONFIG_PATH");
+    }
+    let _ = fs::remove_dir_all(&scratch);
 }

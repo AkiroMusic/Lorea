@@ -457,3 +457,193 @@ fn rebind_recaptures_evidence_and_reattaches_a_detached_anchor() {
         Err(CoreError::EmptyAnchor)
     ));
 }
+
+// Regression guard for undo-after-rebind: every Attached anchor must still
+// quote exactly the text under its range after any history step, or the
+// store's quote-mismatch gate would reject every save of the document.
+// / 回归保护：每步历史操作后 Attached 锚点引文必须与其范围下的正文一致，
+// 否则存储端校验会拒绝该文档的所有后续保存。
+fn assert_saveable(doc: &Document) {
+    for anchor in doc.anchors() {
+        if anchor.state.status == AnchorStatus::Attached {
+            assert_eq!(
+                &doc.text()[anchor.state.range_utf8.clone()],
+                anchor.quote.as_str(),
+                "anchor {} must quote its exact current range",
+                anchor.id.0
+            );
+        }
+    }
+}
+
+#[test]
+fn undo_after_rebind_keeps_rebound_quote() {
+    let mut doc = document("abcdef", 0..3, AnchorPurpose::Annotation);
+    // The edit overlaps the anchor's tail: "abcdef" -> "abXYef", 0..3 -> 0..4.
+    edit(&mut doc, 2..4, "XY", "1");
+    assert_eq!(doc.text(), "abXYef");
+    let id = anchor(&doc).id.clone();
+    // Rebind elsewhere: new evidence "ef", new generation.
+    // / 重绑到别处：新证据、新绑定代数。
+    doc.rebind_anchor(&id, 4..6, 0..6).unwrap();
+    assert_eq!(anchor(&doc).quote, "ef");
+    doc.undo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "abcdef");
+    // The recorded pre-edit state (0..3) must not override the rebound binding.
+    let rebound = anchor(&doc);
+    assert_eq!(rebound.state, state(4..6, AnchorStatus::Attached));
+    assert_eq!(rebound.quote, "ef");
+    assert_eq!(&doc.text()[rebound.state.range_utf8.clone()], rebound.quote);
+    doc.redo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "abXYef");
+    let rebound = anchor(&doc);
+    assert_eq!(rebound.state, state(4..6, AnchorStatus::Attached));
+    assert_eq!(&doc.text()[rebound.state.range_utf8.clone()], rebound.quote);
+}
+
+#[test]
+fn normal_anchor_still_restores_recorded_state() {
+    let mut doc = document("abcdefgh", 1..4, AnchorPurpose::Annotation);
+    doc.add_anchor("other".into(), 0, AnchorPurpose::Annotation, 5..8, 0..8)
+        .unwrap();
+    let other: AnchorId = "other".into();
+    // "abcdefgh" -> "abQh": anchor 1..4 -> 1..3 Modified, other 5..8 -> 2..4
+    // Modified; both changes are recorded at generation 0.
+    let record = edit(&mut doc, 2..7, "Q", "1");
+    assert_eq!(doc.text(), "abQh");
+    let anchor_change = record
+        .anchors
+        .iter()
+        .find(|change| change.id == "anchor".into())
+        .unwrap();
+    let other_change = record
+        .anchors
+        .iter()
+        .find(|change| change.id == other)
+        .unwrap();
+    assert_eq!(anchor_change.generation, 0);
+    assert_eq!(other_change.generation, 0);
+    // Rebind only the first anchor; the other keeps its original generation.
+    doc.rebind_anchor(&"anchor".into(), 3..4, 0..4).unwrap();
+    doc.undo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "abcdefgh");
+    // The non-rebound anchor is restored to its recorded pre-edit state.
+    let restored = doc.anchor(&other).unwrap();
+    assert_eq!(restored.state, other_change.before);
+    assert_eq!(restored.state, state(5..8, AnchorStatus::Attached));
+    // The rebound anchor keeps its rebound binding via positional mapping.
+    let rebound = anchor(&doc);
+    assert_eq!(rebound.state, state(7..8, AnchorStatus::Attached));
+    assert_eq!(&doc.text()[rebound.state.range_utf8.clone()], rebound.quote);
+    doc.redo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "abQh");
+    let replayed = doc.anchor(&other).unwrap();
+    assert_eq!(replayed.state, other_change.after);
+    assert_eq!(replayed.state, state(2..4, AnchorStatus::Modified));
+    let rebound = anchor(&doc);
+    assert_eq!(rebound.state, state(3..4, AnchorStatus::Attached));
+    assert_eq!(&doc.text()[rebound.state.range_utf8.clone()], rebound.quote);
+}
+
+#[test]
+fn multiple_rebinds_and_sequences() {
+    let mut doc = document("abcdefghij", 1..4, AnchorPurpose::Annotation);
+    let a = anchor(&doc).id.clone();
+    doc.add_anchor("other".into(), 0, AnchorPurpose::Annotation, 6..9, 0..10)
+        .unwrap();
+    let b: AnchorId = "other".into();
+    // g1: "abcdefghij" -> "abcdXghij"; a keeps 1..4, b shifts 6..9 -> 5..8.
+    edit(&mut doc, 4..6, "X", "g1");
+    assert_eq!(doc.text(), "abcdXghij");
+    assert_saveable(&doc);
+    // Rebind a (generation 0 -> 1) to "j".
+    doc.rebind_anchor(&a, 8..9, 0..9).unwrap();
+    assert_saveable(&doc);
+    // g2: "abcdXghij" -> "wXYbcdXghij"; a 8..9 -> 10..11, b 5..8 -> 7..10.
+    edit(&mut doc, 0..1, "wXY", "g2");
+    assert_eq!(doc.text(), "wXYbcdXghij");
+    assert_saveable(&doc);
+    // Rebind b (generation 0 -> 1) to "cd".
+    doc.rebind_anchor(&b, 4..6, 0..6).unwrap();
+    assert_saveable(&doc);
+    // g3: "wXYbcdXghij" -> "wXYbcdXghiee"; a 10..11 -> 10..12 NeedsReview.
+    edit(&mut doc, 10..11, "ee", "g3");
+    assert_eq!(doc.text(), "wXYbcdXghiee");
+    assert_saveable(&doc);
+    // Rebind b again (generation 1 -> 2): two rebinds of the same anchor.
+    // / 再次重绑 b：同一锚点第二次重绑。
+    doc.rebind_anchor(&b, 6..7, 0..7).unwrap();
+    assert_saveable(&doc);
+
+    // Phase 1: undo x3 then redo x2.
+    doc.undo(doc.revision()).unwrap(); // g3 reversed -> "wXYbcdXghij"
+    assert_eq!(doc.text(), "wXYbcdXghij");
+    assert_eq!(anchor(&doc).state, state(10..11, AnchorStatus::Attached));
+    assert_eq!(
+        doc.anchor(&b).unwrap().state,
+        state(6..7, AnchorStatus::Attached)
+    );
+    assert_saveable(&doc);
+    doc.undo(doc.revision()).unwrap(); // g2 reversed -> "abcdXghij"
+    assert_eq!(doc.text(), "abcdXghij");
+    assert_eq!(anchor(&doc).state, state(8..9, AnchorStatus::Attached));
+    // b was rebound after g2: positional mapping, not its recorded state.
+    assert_eq!(
+        doc.anchor(&b).unwrap().state,
+        state(4..5, AnchorStatus::Attached)
+    );
+    assert_saveable(&doc);
+    doc.undo(doc.revision()).unwrap(); // g1 reversed -> "abcdefghij"
+    assert_eq!(doc.text(), "abcdefghij");
+    assert_eq!(anchor(&doc).state, state(9..10, AnchorStatus::Attached));
+    // g1 full-covers b's current range; its stale record must not restore 6..9.
+    assert!(matches!(
+        doc.anchor(&b).unwrap().state.status,
+        AnchorStatus::NeedsReview
+    ));
+    assert_saveable(&doc);
+    doc.redo(doc.revision()).unwrap(); // g1 forward -> "abcdXghij"
+    assert_eq!(doc.text(), "abcdXghij");
+    assert_eq!(anchor(&doc).state, state(8..9, AnchorStatus::Attached));
+    assert_saveable(&doc);
+    doc.redo(doc.revision()).unwrap(); // g2 forward -> "wXYbcdXghij"
+    assert_eq!(doc.text(), "wXYbcdXghij");
+    assert_eq!(anchor(&doc).state, state(10..11, AnchorStatus::Attached));
+    // b stays NeedsReview from the g1 round-trip; mapping never re-attaches.
+    // / b 保持待审状态；位置映射不会自动重新附着。
+    assert_eq!(
+        doc.anchor(&b).unwrap().state,
+        state(6..7, AnchorStatus::NeedsReview)
+    );
+    assert_saveable(&doc);
+
+    // Phase 2: interleaved order — undo, redo, undo, undo, redo.
+    doc.undo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "abcdXghij");
+    assert_eq!(anchor(&doc).state, state(8..9, AnchorStatus::Attached));
+    assert_eq!(
+        doc.anchor(&b).unwrap().state,
+        state(4..5, AnchorStatus::NeedsReview)
+    );
+    assert_saveable(&doc);
+    doc.redo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "wXYbcdXghij");
+    assert_eq!(anchor(&doc).state, state(10..11, AnchorStatus::Attached));
+    assert_eq!(
+        doc.anchor(&b).unwrap().state,
+        state(6..7, AnchorStatus::NeedsReview)
+    );
+    assert_saveable(&doc);
+    doc.undo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "abcdXghij");
+    assert_eq!(anchor(&doc).state, state(8..9, AnchorStatus::Attached));
+    assert_saveable(&doc);
+    doc.undo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "abcdefghij");
+    assert_eq!(anchor(&doc).state, state(9..10, AnchorStatus::Attached));
+    assert_saveable(&doc);
+    doc.redo(doc.revision()).unwrap();
+    assert_eq!(doc.text(), "abcdXghij");
+    assert_eq!(anchor(&doc).state, state(8..9, AnchorStatus::Attached));
+    assert_saveable(&doc);
+}

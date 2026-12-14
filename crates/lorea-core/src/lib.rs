@@ -309,6 +309,8 @@ fn changed_status(previous: AnchorStatus, purpose: AnchorPurpose) -> AnchorStatu
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnchorChange {
     pub id: AnchorId,
+    /// Binding generation of the anchor when this change was recorded.
+    pub generation: u64,
     pub before: AnchorState,
     pub after: AnchorState,
 }
@@ -344,6 +346,9 @@ pub struct Document {
     text: String,
     anchors: BTreeMap<AnchorId, Anchor>,
     used_anchor_ids: BTreeSet<AnchorId>,
+    /// Monotonic per-anchor counter, bumped whenever the binding is replaced
+    /// wholesale; history records capture it to skip stale exact restorations.
+    binding_generations: BTreeMap<AnchorId, u64>,
     undo: Vec<UndoGroup>,
     redo: Vec<UndoGroup>,
 }
@@ -356,6 +361,7 @@ impl Document {
             text,
             anchors: BTreeMap::new(),
             used_anchor_ids: BTreeSet::new(),
+            binding_generations: BTreeMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -382,6 +388,12 @@ impl Document {
             text: self.text.clone(),
             anchors: self.anchors.values().cloned().collect(),
         }
+    }
+
+    /// Current binding generation of an anchor; IDs without a record start at
+    /// zero. / 锚点当前绑定代数；无记录的 ID 从零开始。
+    fn generation_of(&self, id: &AnchorId) -> u64 {
+        *self.binding_generations.get(id).unwrap_or(&0)
     }
 
     fn check_revision(&self, actual: Revision) -> Result<Revision, CoreError> {
@@ -464,6 +476,10 @@ impl Document {
         let Some(anchor) = self.anchors.get_mut(id) else {
             return Err(CoreError::UnknownAnchor);
         };
+        // A rebind replaces the anchor's immutable evidence, so history records
+        // from earlier generations must not restore this anchor's exact state.
+        // / 重绑替换锚点的不可变证据，旧代会话记录不得精确恢复该锚点状态。
+        *self.binding_generations.entry(id.clone()).or_insert(0) += 1;
         anchor.quote = self.text[range.clone()].to_owned();
         anchor.prefix = self.text[context.start..range.start].to_owned();
         anchor.suffix = self.text[range.end..context.end].to_owned();
@@ -503,6 +519,12 @@ impl Document {
         if self.used_anchor_ids.contains(&anchor.id) {
             return Err(CoreError::AnchorIdAlreadyUsed);
         }
+        // Restoring replaces the anchor wholesale, so stale session records
+        // must not override it. / 恢复整体替换锚点，过期会话记录不得覆盖当前绑定。
+        *self
+            .binding_generations
+            .entry(anchor.id.clone())
+            .or_insert(0) += 1;
         self.used_anchor_ids.insert(anchor.id.clone());
         self.anchors.insert(anchor.id.clone(), anchor);
         Ok(())
@@ -556,6 +578,14 @@ impl Document {
             .and_then(|n| n.checked_add(edit.inserted.len()))
             .ok_or(CoreError::OffsetOverflow)?;
         let removed = self.text[edit.range_utf8.clone()].to_owned();
+        // Generations are read before the mutable anchor loop: `generation_of`
+        // borrows all of `self`, so it cannot run while `self.anchors` is
+        // mutably borrowed. / 可变循环前先读取代数，避免借用冲突。
+        let generations: BTreeMap<AnchorId, u64> = self
+            .anchors
+            .keys()
+            .map(|id| (id.clone(), self.generation_of(id)))
+            .collect();
         let mut changes = Vec::new();
         for anchor in self.anchors.values_mut() {
             let before = anchor.state.clone();
@@ -569,6 +599,7 @@ impl Document {
             if before != anchor.state {
                 changes.push(AnchorChange {
                     id: anchor.id.clone(),
+                    generation: generations[&anchor.id],
                     before,
                     after: anchor.state.clone(),
                 });
@@ -658,6 +689,11 @@ impl Document {
             anchor.revision = revision;
         }
         for change in &record.anchors {
+            // Stale binding generation: the anchor was rebound after this
+            // record; keep positional mapping instead of exact restoration.
+            if change.generation != self.generation_of(&change.id) {
+                continue;
+            }
             if let Some(anchor) = self.anchors.get_mut(&change.id) {
                 anchor.state = if forward {
                     change.after.clone()

@@ -6,7 +6,7 @@ This document describes how Lorea is implemented: the process model, storage, th
 
 ## 1. Status / 状态
 
-The v1 feature set is complete and passed preliminary acceptance on 2026-12-12. The schema is at version 15 (migrations 0001–0015) and the workspace carries 168 tests. Final acceptance items remain: real-device physical IME, macOS Apple Silicon, and release performance baselines. Windows 11 x64 is the verified platform.
+Lorea ships as **v1.0.0** (2026-12-15): the v1 feature set passed preliminary acceptance on 2026-12-12 and the stability round landed on top. The schema is at version 15 (migrations 0001–0015) and the workspace carries 189 tests; the measured performance baseline lives in [PERFORMANCE.md](PERFORMANCE.md). Final acceptance items remain: real-device physical IME, macOS Apple Silicon, and on-device experience sweeps. Windows 11 x64 is the verified platform.
 
 v1 功能集已完成，2026-12-12 通过初步验收。schema 版本为 15（迁移 0001–0015），工作区共 168 项测试。最终验收项仍为：真机物理输入法、macOS Apple Silicon 与发布性能基线。已验证平台为 Windows 11 x64。
 
@@ -84,11 +84,15 @@ Annotations carry a color (`yellow`/`green`/`blue`/`pink`), a resolved flag and 
 
 批注带颜色（`yellow`/`green`/`blue`/`pink`）、已解决标记与批注历史；面板支持颜色筛选与按新选区重绑。显式设定链接通过 `entity_links` 把 `EntityName` 锚点连到词条；设定详情列出出场与回查，恢复或激活后链接边框立即重绘。
 
-## 7. History and backups / 历史与备份
+## 7. History, backups and crash recovery / 历史、备份与崩溃恢复
 
 Each document keeps up to 50 history checkpoints (`document_versions`: body snapshot plus metadata), created manually, on a background beat, before a restore, and on close. Deduplication is per `(document, revision)` with the first snapshot winning. Restoring a checkpoint first confirms there is nothing unsaved, writes a `before-restore` checkpoint, replaces the body and anchors — including re-mounting the snapshot's `EntityName` link anchors — then marks the document dirty so the restore itself is saved atomically. Undo/redo is cleared for that document after a restore.
 
 每章最多保留 50 个历史检查点（`document_versions`：正文快照加元数据），来源包括手动、后台节拍、恢复前与关窗。去重按 `(document, revision)`，首个快照胜出。恢复检查点前先确认无未保存内容，写入 `before-restore` 检查点，替换正文与锚点（含重挂快照中的 `EntityName` 链接锚点），再把文档标记为脏，使恢复本身原子落库。恢复后该文档的撤销/重做被清空。
+
+Crash recovery snapshots mirror dirty buffers into `<project>/recovery/<document>.json` at most every 5 seconds (temp file + rename), carrying the base revision, an RFC 3339 capture time and a SHA-256 text checksum; the file is removed after a real commit and verified on read. On open, snapshots newer than the stored document surface in a dialog offering “恢复为新章节 / Recover as new chapter” (a brand-new chapter, never an overwrite) or discard. The mirror rides the autosave tick and is best effort — it never blocks saving.
+
+崩溃恢复快照最多每 5 秒把脏缓冲（临时文件加重命名）镜像到 `<project>/recovery/<document>.json`，携带基础版本、RFC 3339 捕获时间与 SHA-256 校验；真正提交后删除，读取时校验。打开项目时比已存正文更新的快照弹窗处置：“恢复为新章节”（全新章节，绝不覆盖）或丢弃。镜像挂在自动保存节拍上，尽力而为，绝不阻塞保存。
 
 Backups are `.lorea-backup` zip archives produced from SQLite's online backup API, with a manifest carrying a SHA-256 per entry. Daily backups run on the background executor (first check about an hour after opening) and retain the newest 7; manual backup and restore verify the manifest and integrity before replacing anything, and the restore path opens the archive through the same `Store::open` checks as a normal project.
 
@@ -106,6 +110,10 @@ Mention candidates are produced by scanning prose against names and aliases. Can
 
 ## 9. Materials and import / 素材与导入
 
+Manuscript import brings an existing TXT/Markdown/DOCX novel in as a volume: the worker extracts, lines are split by heading markers (第 N 章/回/节/卷/部/篇 with separator guards, 序章/楔子/尾声/番外, Markdown hashes, English “Chapter N”), the plan is previewed per chapter, and commit writes the volume and chapter bodies with the original file untouched.
+
+旧稿导入把已有 TXT/Markdown/DOCX 小说导入为卷：worker 提取、按标题行切分（带分隔符防误报的第 N 章/回/节/卷/部/篇、序章/楔子/尾声/番外、Markdown 标题、英文 Chapter N）、逐章预览后写入卷与正文，原文件不动。
+
 Import is offline and subprocess-isolated: `lorea-app --import-worker` receives a JSON request, extracts TXT, DOCX, EPUB (spine order), text-layer PDF (per-page locators) or static HTML (no scripts executed), and returns JSON with blocks and locators. Stdout/stderr are drained by dedicated threads so responses larger than the pipe buffer cannot deadlock; worker panics and non-zero exits are returned as a real “文件解析失败 / file parse failed” reason. Extraction limits: 100 MiB file, 500 MiB decompressed, 100 MiB per archive entry, 5,000 archive entries, 20 M characters, 100,000 blocks, 2,000 PDF pages. TXT decoding tries UTF-8/UTF-16/GB18030; HTML decoding follows BOM → meta charset → GBK; EPUB hrefs are percent-decoded before path checks; over-limit ZIP entries are capped during extraction.
 
 导入完全离线且子进程隔离：`lorea-app --import-worker` 接收 JSON 请求，提取 TXT、DOCX、EPUB（spine 顺序）、文本层 PDF（按页定位）或静态 HTML（不执行脚本），返回带块与定位的 JSON。stdout/stderr 由专用线程排空，超过管道缓冲的响应不会死锁；worker panic 与非零退出以真实的“文件解析失败 / file parse failed”原因返回。提取限额：100 MiB 文件、500 MiB 解压、单归档条目 100 MiB、5,000 归档条目、2,000 万字符、10 万块、2,000 PDF 页。TXT 解码尝试 UTF-8/UTF-16/GB18030；HTML 按 BOM → meta charset → GBK 解码；EPUB href 在路径检查前先百分号解码；超限 ZIP 条目在解压时封顶。
@@ -116,7 +124,9 @@ Imported text becomes a source with tags, split into extractions and blocks. Exc
 
 ## 10. Search and export / 搜索与导出
 
-Search is literal and scoped: current chapter, all prose, lore (names/aliases/introductions), materials (sources/excerpts) or everything, with results navigating to the matched range or lore detail. Export produces TXT, Markdown or annotation lists; a rescue snapshot can be written from the live editor buffer with document ids, revisions and UTC time.
+Search is literal and scoped: current chapter, all prose, lore (names/aliases/introductions), materials (sources/excerpts) or everything. Results are grouped by kind with total-versus-shown counters; prose hits are capped at 20 per chapter so one noisy chapter cannot crowd out the rest, and totals are counted up to 10,000 per kind.
+
+搜索为字面搜索并按范围过滤：当前章、全部正文、设定（名称/别名/介绍）、素材（来源/摘录）或全部。结果按类别分组并显示总数/已显示；每章正文命中上限 20，避免单章刷屏；每类总数最多统计 10,000。 Export produces TXT, Markdown or annotation lists; a rescue snapshot can be written from the live editor buffer with document ids, revisions and UTC time.
 
 搜索为字面搜索并按范围过滤：当前章、全部正文、设定（名称/别名/介绍）、素材（来源/摘录）或全部；结果跳转到命中范围或设定详情。导出生成 TXT、Markdown 或批注清单；救援快照可从实时编辑器缓冲写出，携带文档 id、版本与 UTC 时间。
 
@@ -146,7 +156,7 @@ The consistency report is deterministic and reads only structured data: deleted 
 
 ## 13. Testing and quality gates / 测试与质量门槛
 
-The workspace carries 168 tests: core transaction/anchor unit tests; store tests covering saves and stale revisions, annotation/link bundles, history, backups integrity, materials, search, relations semantics (inverse labels, symmetric canonical rows with trigger rejection), story time (signed ticks, fixed-calendar round trips, overflow rejection, hidden round trips), consistency, and migration fixtures (v1 in place; v11/v12 with linked data up to v15); GPUI integration tests for the workbench, lore, annotations, timeline, relations and project switching; and an ADR-0002 harness driving the real `InputHandler` protocol for IME/unmark/scroll patches. All fixtures use generated text only.
+The workspace carries 189 tests: core transaction/anchor unit tests; store tests covering saves and stale revisions, annotation/link bundles, history, backups integrity, materials, search, relations semantics (inverse labels, symmetric canonical rows with trigger rejection), story time (signed ticks, fixed-calendar round trips, overflow rejection, hidden round trips), consistency, and migration fixtures (v1 in place; v11/v12 with linked data up to v15); GPUI integration tests for the workbench, lore, annotations, timeline, relations and project switching; and an ADR-0002 harness driving the real `InputHandler` protocol for IME/unmark/scroll patches. All fixtures use generated text only.
 
 工作区共 168 项测试：core 事务/锚点单元测试；store 覆盖保存与旧版本拒绝、批注/链接包、历史、备份完整性、素材、搜索、关系语义（正反称谓、对称规范行与触发器拒绝）、故事时间（有符号 tick、固定历往返、溢出拒绝、隐藏往返）、一致性与迁移样本（v1 原位；v11/v12 带关联数据升到 v15）；GPUI 集成测试覆盖工作台、设定、批注、时间线、关系与项目切换；以及 ADR-0002 挂具驱动真实 `InputHandler` 协议验证 IME/unmark/滚动补丁。全部样本仅使用自造文本。
 
@@ -173,4 +183,5 @@ The runtime is offline by construction: no accounts, telemetry, cloud calls, AI 
 - Real-device physical IME (including rapid composition cancel and window switching) and macOS Apple Silicon remain final-acceptance items. / 真机物理输入法（含快速取消组合与窗口切换）与 macOS Apple Silicon 仍属最终验收。
 - Release performance baselines are not yet measured: 100-chapter/1M-character projects, search P95 at 100k/500k hits, 1,000-image galleries, 200/500-node graphs and maximum autosave latency. / 发布性能基线尚未测量：100 章/百万字项目、10 万/50 万命中搜索 P95、千图图库、200/500 节点关系图与最大自动保存延迟。
 - The A01–A35 acceptance matrix has been verified per-step at store/UI-state level; a full on-screen author session is still required by Task 10. / A01–A35 验收矩阵已按步骤在 store/UI 状态层验证；Task 10 仍要求完整实屏作者流程。
+- The round-17 crash-recovery acceptance session verified the packaged binary on screen (see [ACCEPTANCE.md](ACCEPTANCE.md) round 17); physical-IME candidate paging, composition cancel on chapter switch, DPI sweeps and macOS remain real-device items.
 - Round-16 review deferred 13 items, including one product decision: the relative-calendar “story day” input currently stores the entered number as a raw tick, while the store contract defines day N = N × minutes-per-day; the two scales should be reconciled with a data migration before any relative-calendar conversion is added. / 第 16 轮审读缓办 13 项，其中一项待产品决策：相对历“故事日”输入当前把输入整数原样存为 tick，而存储层契约定义第 N 日 = N × 每日分钟数；在引入任何相对历换算前，应以数据迁移统一两套口径。

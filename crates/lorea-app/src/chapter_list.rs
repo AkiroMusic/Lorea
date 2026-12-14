@@ -225,6 +225,7 @@ impl Workbench {
         let project_folder_entity = cx.entity();
         let plus_action_entity = cx.entity();
         let collapse_action_entity = cx.entity();
+        let manuscript_import_entity = cx.entity();
         div()
             .v_flex()
             .size_full()
@@ -393,6 +394,7 @@ impl Workbench {
                                         let chapter_entity = plus_action_entity.clone();
                                         let group_entity = new_group_entity.clone();
                                         let root_entity = root_group_entity.clone();
+                                        let import_entity = manuscript_import_entity.clone();
                                         menu.item(PopupMenuItem::new("新建章节").on_click(
                                             move |_, window, cx| {
                                                 chapter_entity.update(cx, |this, cx| {
@@ -409,11 +411,18 @@ impl Workbench {
                                                 });
                                             },
                                         ))
+                                        .item(PopupMenuItem::new("新建根级卷").on_click(
+                                            move |_, window, cx| {
+                                                root_entity.update(cx, |this, cx| {
+                                                    this.create_group_inline(None, window, cx)
+                                                });
+                                            },
+                                        ))
                                         .item(
-                                            PopupMenuItem::new("新建根级卷").on_click(
+                                            PopupMenuItem::new("导入旧稿…").on_click(
                                                 move |_, window, cx| {
-                                                    root_entity.update(cx, |this, cx| {
-                                                        this.create_group_inline(None, window, cx)
+                                                    import_entity.update(cx, |this, cx| {
+                                                        this.open_manuscript_import(window, cx)
                                                     });
                                                 },
                                             ),
